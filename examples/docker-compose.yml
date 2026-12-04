@@ -1,0 +1,16 @@
+# Run the fake next to your app. Point your app's Graph base URL at
+# http://meta-fake:9090 and its webhook route at whatever WEBHOOK_URL says.
+services:
+  meta-fake:
+    image: ghcr.io/lakshyapocketlab/meta-whatsapp-fake-server:latest
+    ports:
+      - "9090:9090"
+    environment:
+      FAKE_META_LATENCY_MS: "150"
+      FAKE_META_JITTER_MS: "100"
+      FAKE_META_THROUGHPUT_PER_SECOND: "80"
+      FAKE_META_ERROR_RATES_JSON: '{"130429":1,"500":0.5}'
+      # Uncomment to send signed status webhooks back to your app:
+      # FAKE_META_WEBHOOK_URL: "http://app:8080/webhooks/whatsapp"
+      # FAKE_META_APP_SECRET: "test-app-secret"
+      # FAKE_META_STATUS_CALLBACKS: "true"

@@ -1,0 +1,4 @@
+/meta-whatsapp-fake-server
+*.test
+*.out
+.env
