@@ -18,7 +18,7 @@ No real messages are sent, no Meta account is needed, and nothing is billed.
 - Per-number statistics: throughput timeline, error codes, latency percentiles, duplicate sends
 
 📖 Why we built it and how we use it:
-[Your WhatsApp integration works. Does it work at 80 messages a second?](https://lakshyapocketlab.com/load-testing-whatsapp-cloud-api/)
+[Your WhatsApp integration works. Will it survive peak hour? Here's how to load-test it](https://lakshyapocketlab.com/load-testing-whatsapp-cloud-api/)
 
 ## Contents
 
