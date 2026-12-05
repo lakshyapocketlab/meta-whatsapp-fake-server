@@ -17,6 +17,9 @@ No real messages are sent, no Meta account is needed, and nothing is billed.
 - Fault settings can be changed at runtime, without a restart, while a load test is running
 - Per-number statistics: throughput timeline, error codes, latency percentiles, duplicate sends
 
+📖 Why we built it and how we use it:
+[Your WhatsApp integration works. Does it work at 80 messages a second?](https://lakshyapocketlab.com/load-testing-whatsapp-cloud-api/)
+
 ## Contents
 
 - [Why use it](#why-use-it)
