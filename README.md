@@ -17,6 +17,51 @@ No real messages are sent, no Meta account is needed, and nothing is billed.
 - Fault settings can be changed at runtime, without a restart, while a load test is running
 - Per-number statistics: throughput timeline, error codes, latency percentiles, duplicate sends
 
+## Contents
+
+- [Why use it](#why-use-it)
+- [Quick start](#quick-start)
+- [How it works](#how-it-works)
+- [Connecting your application](#connecting-your-application)
+- [Faked Graph endpoints](#faked-graph-endpoints)
+- [Configuration](#configuration)
+- [Fault injection](#fault-injection)
+- [Status webhooks](#status-webhooks)
+- [Control API](#control-api)
+- [Reading the statistics](#reading-the-statistics)
+- [Recipes](#recipes)
+- [Running a load test](#running-a-load-test)
+- [Deploying](#deploying)
+- [Troubleshooting](#troubleshooting)
+- [FAQ](#faq)
+- [Limitations](#limitations)
+- [Development](#development)
+
+## Why use it
+
+The real Cloud API is a poor place to test at scale:
+
+- Every message costs money and goes to a real phone.
+- Test numbers are limited, and new numbers start on a low messaging tier.
+- You cannot make Meta return a `130429` rate-limit error, a `503` or a hung connection on
+  demand, so the retry, backoff and queueing code paths that matter most in production are the
+  ones you never exercise.
+- Webhook traffic arrives when Meta decides, so you cannot test your webhook receiver at 5,000
+  requests per second.
+
+This server gives you all of that on `localhost`, in CI or next to a staging environment.
+
+| | Real Cloud API | This server |
+|---|---|---|
+| Cost per message | Billed | Free |
+| Needs a Meta app, WABA and number | Yes | No |
+| Works offline and in CI | No | Yes |
+| Rate limit (`130429`) on demand | No | Yes, at a set rate or percentage |
+| `5xx`, hangs and connection resets on demand | No | Yes |
+| Change conditions mid-test | No | Yes, over HTTP |
+| Webhook load on demand | No | Yes, up to 1,000,000 per blast |
+| Per-number throughput and latency report | No | Yes |
+
 ## Quick start
 
 ```bash
@@ -25,14 +70,7 @@ docker run --rm -p 9090:9090 ghcr.io/lakshyapocketlab/meta-whatsapp-fake-server
 go run .
 ```
 
-Then change only the Graph base URL in the application under test:
-
-```diff
-- https://graph.facebook.com/v21.0/<PHONE_NUMBER_ID>/messages
-+ http://localhost:9090/v21.0/<PHONE_NUMBER_ID>/messages
-```
-
-Any API version segment and any access token are accepted.
+Send a message:
 
 ```bash
 curl -s localhost:9090/v21.0/1234567890/messages \
@@ -40,6 +78,78 @@ curl -s localhost:9090/v21.0/1234567890/messages \
   -d '{"messaging_product":"whatsapp","to":"15550001111","type":"text","text":{"body":"hi"}}'
 # {"messaging_product":"whatsapp","contacts":[{"input":"15550001111","wa_id":"15550001111"}],"messages":[{"id":"wamid.…"}]}
 ```
+
+See what happened:
+
+```bash
+curl -s localhost:9090/_control/stats | jq .global
+```
+
+Image tags: `latest`, each release version (for example `0.1.0`) and `0.1`. Pin a version for
+repeatable tests.
+
+## How it works
+
+```
+ load generator ──► your app ──── Graph calls ────► fake server ──┐
+                       ▲          (base URL swapped)    │         │ stats, config,
+                       │                                │         │ reset, blast
+                       └──── signed status webhooks ◄───┘         │
+                                                       you ──► /_control/*
+```
+
+For each `POST /{version}/{phone_number_id}/messages` the server:
+
+1. Checks `Authorization` (only when `-require-auth` is on) and validates the JSON body.
+2. Waits for the configured latency (fixed + random jitter, optionally per number).
+3. Applies the per-number throughput limit (`130429` when exceeded).
+4. Applies the daily unique-recipient cap, if enabled (`131049` when exceeded).
+5. Rolls the configured error percentages and injects one if it hits.
+6. Otherwise returns Meta's success response with a new `wamid`, and, if status callbacks are
+   on, schedules `sent`, `delivered` and `read` webhooks.
+
+Every request, success or failure, is recorded in the statistics.
+
+## Connecting your application
+
+Change only the Graph base URL. Keep the API version, paths and request bodies as they are.
+
+```diff
+- https://graph.facebook.com/v21.0/<PHONE_NUMBER_ID>/messages
++ http://localhost:9090/v21.0/<PHONE_NUMBER_ID>/messages
+```
+
+Any API version segment and any access token are accepted. Most applications already keep the
+base URL in one place; make it an environment variable if it is not:
+
+```bash
+# your app's environment
+GRAPH_API_BASE_URL=http://localhost:9090      # production: https://graph.facebook.com
+```
+
+Examples of the one-line change in common clients:
+
+```js
+// Node.js (fetch / axios)
+const GRAPH = process.env.GRAPH_API_BASE_URL ?? "https://graph.facebook.com";
+await fetch(`${GRAPH}/v21.0/${phoneNumberId}/messages`, { method: "POST", headers, body });
+```
+
+```python
+# Python (requests / httpx)
+GRAPH = os.getenv("GRAPH_API_BASE_URL", "https://graph.facebook.com")
+httpx.post(f"{GRAPH}/v21.0/{phone_number_id}/messages", headers=headers, json=payload)
+```
+
+```go
+// Go
+base := cmp.Or(os.Getenv("GRAPH_API_BASE_URL"), "https://graph.facebook.com")
+req, _ := http.NewRequest("POST", base+"/v21.0/"+phoneNumberID+"/messages", body)
+```
+
+If your app runs in Docker next to the fake, use the service name, for example
+`http://meta-fake:9090`. From a container to a fake on the host, use
+`http://host.docker.internal:9090`.
 
 ## Faked Graph endpoints
 
@@ -56,11 +166,18 @@ curl -s localhost:9090/v21.0/1234567890/messages \
 | `GET /{v}/oauth/access_token` | A fake token |
 | anything else | Meta-style 404 error, counted in stats |
 
-Errors use Meta's envelope: `{"error":{"message","type","code","fbtrace_id"}}` (plus `error_subcode` where Meta sends one).
+Errors use Meta's envelope, so your existing error parsing works unchanged:
+
+```json
+{"error":{"message":"(#130429) Rate limit hit: message throughput exceeded","type":"OAuthException","code":130429,"fbtrace_id":"A…"}}
+```
+
+`error_subcode` is added where Meta sends one.
 
 ## Configuration
 
 Every setting is a flag with an environment-variable fallback. A flag wins over the variable.
+Fault settings set at startup can be changed later through `POST /_control/config`.
 
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
@@ -81,23 +198,76 @@ Every setting is a flag with an environment-variable fallback. A flag wins over 
 | `-status-delivered-delay-ms` | `FAKE_META_STATUS_DELIVERED_DELAY_MS` | `1500` | Delay before `delivered` |
 | `-status-read-delay-ms` | `FAKE_META_STATUS_READ_DELAY_MS` | `4000` | Delay before `read` |
 
+Example with flags:
+
+```bash
+go run . -latency-ms 150 -jitter-ms 100 -throughput-per-second 80 \
+  -error-rates-json '{"130429":1,"500":0.5}' \
+  -webhook-url http://localhost:8080/webhooks/whatsapp -app-secret test-app-secret \
+  -status-callbacks
+```
+
 > **Security:** the control API has no authentication. Anyone who can reach it can change
 > faults, reset state or start a webhook blast. Keep the server on a private network, or use
 > `-control-on-graph=false` with `-control-addr 127.0.0.1:9091`.
 
-Error kinds for `error_rates_pct`:
+## Fault injection
 
-| Kind | Meaning |
-|---|---|
-| `130429` | Throughput rate limit hit |
-| `131048` | Spam rate limit hit |
-| `131056` | Too many messages to the same recipient (pair rate limit) |
-| `131026` | Message undeliverable |
-| `190` | Access token expired or invalid |
-| `100` | Invalid parameter |
-| `500`, `503` | Bare HTTP 500 / 503 |
-| `hang` | Request is held open until the client gives up |
-| `reset` | TCP connection is reset |
+### Latency
+
+`latency.fixed_ms` is added to every Graph call, plus a random `0..jitter_ms`. Use
+`per_number_latency` to make one number slow while the others stay fast, which is how you find
+head-of-line blocking in a shared queue:
+
+```json
+{"latency": {"fixed_ms": 100, "jitter_ms": 50},
+ "per_number_latency": {"1234567890": {"fixed_ms": 3000, "jitter_ms": 0}}}
+```
+
+### Throughput limit
+
+Meta allows about 80 messages per second per business phone number by default. The server
+counts sends per `phone_number_id` over a sliding one-second window and returns `130429` above
+`throughput_per_second`. Set it to `0` to turn the limit off and measure your app's raw
+ceiling.
+
+### Daily unique-recipient cap
+
+Meta limits how many unique users a number can start conversations with in 24 hours (the
+messaging tier). With `daily_recipient_cap_enabled`, new recipients beyond
+`daily_recipient_cap` in the current UTC day get `131049`. Repeat recipients still succeed.
+
+### Random errors
+
+`error_rates_pct` maps an error kind to the percentage of sends that should fail with it. The
+percentages are independent and checked after the throughput and daily caps.
+
+| Kind | HTTP | Meaning | What your app should usually do |
+|---|---|---|---|
+| `130429` | 400 | Throughput rate limit hit | Back off, retry later |
+| `131048` | 400 | Spam rate limit hit | Slow down for that number |
+| `131056` | 400 | Too many messages to the same recipient (pair rate limit) | Delay that recipient |
+| `131026` | 400 | Message undeliverable | Do not retry; mark failed |
+| `190` | 401 | Access token expired or invalid | Refresh the token or alert |
+| `100` | 400 | Invalid parameter | Do not retry; fix the request |
+| `500`, `503` | 500 / 503 | Server error (Meta envelope, `code` 2) | Retry with backoff |
+| `hang` | — | Request is held open until the client gives up | Your client timeout must fire |
+| `reset` | — | TCP connection is reset | Retry; check you do not double-send |
+
+`hang` and `reset` are the ones most apps get wrong: a missing client timeout turns `hang` into
+a stuck worker, and a blind retry after `reset` can send the same message twice. The
+`duplicate_wamidless_retries` statistic shows the second problem directly.
+
+## Status webhooks
+
+Set `-webhook-url`, `-app-secret` and `-status-callbacks`. After every successful send the
+server POSTs three Meta-shaped `statuses` webhooks to your app: `sent`, `delivered` and `read`,
+each carrying the same `wamid` it returned. Delays are measured from the send, not chained.
+
+Each request carries `X-Hub-Signature-256: sha256=<hex(HMAC-SHA256(body, app_secret))>`,
+exactly like Meta, so your signature check runs as it does in production. Payloads use
+`object: "whatsapp_business_account"` and put the phone number id in
+`entry[].changes[].value.metadata.phone_number_id`.
 
 ## Control API
 
@@ -113,7 +283,7 @@ you set it.
 | `POST /_control/config` | Partial update: only the fields you send change |
 | `POST /_control/webhooks/blast` | Sends a batch of webhooks at your app (needs `-webhook-url`) |
 
-Changing conditions in the middle of a test:
+### Changing conditions in the middle of a test
 
 ```bash
 curl -X POST localhost:9090/_control/config -d '{
@@ -126,7 +296,13 @@ curl -X POST localhost:9090/_control/config -d '{
 }'
 ```
 
-Webhook blast, e.g. to load-test your webhook receiver:
+Config fields: `latency` (`fixed_ms`, `jitter_ms`), `per_number_latency`,
+`throughput_per_second`, `error_rates_pct`, `daily_recipient_cap_enabled`,
+`daily_recipient_cap`. To clear all errors, send `{"error_rates_pct": {}}`.
+
+### Webhook blast
+
+Load-test your webhook receiver on its own, independent of sends:
 
 ```bash
 curl -X POST localhost:9090/_control/webhooks/blast -d '{
@@ -136,25 +312,112 @@ curl -X POST localhost:9090/_control/webhooks/blast -d '{
 }'
 ```
 
-`kind` is `status`, `message` or `mixed`. The response reports how many were sent, HTTP status
-counts and latency.
+| Field | Meaning |
+|---|---|
+| `count` | Number of webhook requests (max 1,000,000) |
+| `concurrency` | Parallel senders (max 1,000) |
+| `kind` | `status`, `message` (inbound user messages) or `mixed` |
+| `phone_number_id` | Value put in `metadata.phone_number_id` |
+| `wamids` | Optional list of real `wamid`s for status updates, e.g. ones your app stored |
+| `batch_size` | Events per request, like Meta's batched deliveries (max 1,000) |
+| `invalid_signature_pct` | Percentage sent with a wrong signature; your app should reject them |
+| `duplicate_pct` | Percentage re-sent as exact duplicates; your app should be idempotent |
 
-Limits on one blast: `count` up to 1,000,000, `concurrency` up to 1,000 and `batch_size` up to
-1,000. Larger values get a 400.
+The response reports `sent`, `counts_by_http_status` (e.g. `{"200":4950,"401":50}`, plus
+`transport_error` for failed connections) and `latency` percentiles of your receiver.
 
-## Example load test
+## Reading the statistics
+
+`GET /_control/stats` returns a `global` block and one block per `phone_number_id`:
+
+```json
+{
+  "global": {
+    "total_requests": 120431,
+    "successes": 118012,
+    "errors_by_code": {"130429": 1802, "500": 601, "hang": 16},
+    "max_observed_msgs_per_second": 81,
+    "timeline_last_600s": [{"unix_sec": 1764950400, "count": 80}],
+    "distinct_recipients": 50000,
+    "distinct_recipients_by_day": {"2026-12-05": 50000},
+    "duplicate_wamidless_retries": 12,
+    "latency": {"p50_ms": 151.2, "p95_ms": 241.7, "p99_ms": 249.3}
+  },
+  "phone_numbers": {
+    "1234567890": {"total_requests": 60210, "successes": 59001, "errors_by_code": {"130429": 900}}
+  }
+}
+```
+
+What to look for:
+
+- **`max_observed_msgs_per_second` vs your limit.** Above the configured throughput means your
+  app is not pacing per number; far below means it is leaving capacity unused.
+- **`timeline_last_600s`.** A flat line at the limit is healthy pacing. A saw-tooth means bursts
+  followed by backoff.
+- **`errors_by_code["130429"]`.** With the limit on and no random `130429`, this should be near
+  zero if your app paces itself.
+- **`duplicate_wamidless_retries`.** The same `(number, recipient, body)` sent again within 60
+  seconds. Non-zero after `reset` or `hang` faults usually means a user got a message twice.
+- **Per-number blocks.** Uneven `successes` across numbers can mean one tenant is starving the
+  others.
+
+Reset between runs with `POST /_control/reset`.
+
+## Recipes
+
+**Smoke test in CI.** Run the image as a service, run your integration tests, then assert on
+`/_control/stats`, for example that `successes` equals the number of messages your test sent.
+
+**Prove your backoff works.** Set `throughput_per_second` to 20, push 200 messages per second
+through your app, and check that `max_observed_msgs_per_second` settles near 20 and that every
+message eventually succeeds.
+
+**Find a missing timeout.** Set `{"error_rates_pct": {"hang": 2}}` and watch your worker count
+or queue depth. If throughput drops to zero over time, a client is waiting forever.
+
+**Test idempotency.** Set `{"error_rates_pct": {"reset": 2}}` and check
+`duplicate_wamidless_retries`. Then blast webhooks with `duplicate_pct: 5` and confirm your
+database has no duplicate status rows.
+
+**Simulate a Meta incident mid-test.** Start healthy, then halfway through post
+`{"error_rates_pct": {"503": 30}, "latency": {"fixed_ms": 2000}}`, then clear it. Measure how
+long your queue takes to drain.
+
+**Fairness across tenants.** Send from many `phone_number_id`s at once with one made slow via
+`per_number_latency`. Check that the fast numbers keep their throughput.
+
+## Running a load test
+
+Use any load generator against **your app** (not the fake). A minimal [k6](https://k6.io)
+script:
+
+```js
+// load.js — k6 run load.js
+import http from "k6/http";
+export const options = { scenarios: { send: {
+  executor: "constant-arrival-rate", rate: 200, timeUnit: "1s",
+  duration: "5m", preAllocatedVUs: 200 } } };
+export default function () {
+  http.post("http://localhost:8080/your/send/endpoint", JSON.stringify({
+    to: `1555${Math.floor(Math.random() * 1e7)}`, text: "load test" }),
+    { headers: { "Content-Type": "application/json" } });
+}
+```
+
+A full run:
 
 ```bash
-docker run --rm -p 9090:9090 \
+docker run -d --name meta-fake -p 9090:9090 \
   -e FAKE_META_LATENCY_MS=150 -e FAKE_META_JITTER_MS=150 \
   -e FAKE_META_ERROR_RATES_JSON='{"130429":1,"500":0.5}' \
   -e FAKE_META_WEBHOOK_URL=http://host.docker.internal:8080/webhooks/whatsapp \
   -e FAKE_META_APP_SECRET=test-app-secret -e FAKE_META_STATUS_CALLBACKS=true \
   ghcr.io/lakshyapocketlab/meta-whatsapp-fake-server
 
-# …run your load generator against your app…
-
-curl -s localhost:9090/_control/stats | jq
+curl -s -X POST localhost:9090/_control/reset
+k6 run load.js
+curl -s localhost:9090/_control/stats | jq .global
 ```
 
 A Docker Compose example is in [`examples/docker-compose.yml`](examples/docker-compose.yml).
@@ -168,6 +431,14 @@ Graph base URL to the fake's internal address.
 
 State is kept in memory, so run a single replica per test.
 
+To keep the control API away from anything public:
+
+```bash
+docker run -p 9090:9090 -p 127.0.0.1:9091:9091 \
+  -e FAKE_META_CONTROL_ON_GRAPH=false -e FAKE_META_CONTROL_ADDR=:9091 \
+  ghcr.io/lakshyapocketlab/meta-whatsapp-fake-server
+```
+
 Built-in limits keep one misbehaving client from exhausting memory:
 
 - Request bodies: 1 MiB, or 100 MiB for media uploads.
@@ -176,6 +447,34 @@ Built-in limits keep one misbehaving client from exhausting memory:
   `_overflow` entry. Each number tracks up to 1,000,000 distinct recipients.
 
 `POST /_control/reset` frees everything.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| Your app still reaches Meta | The base URL is hard-coded somewhere else, e.g. media or template calls |
+| `connection refused` from a container | Use the service name or `host.docker.internal`, not `localhost` |
+| Every send returns `130429` | `throughput_per_second` is lower than your test rate; raise it or set `0` |
+| Every send returns `190` | `-require-auth` is on and your app sends no `Authorization: Bearer` header |
+| Webhooks get `401`/`403` from your app | `-app-secret` differs from the secret your app verifies with |
+| No webhooks arrive | `-webhook-url` is empty, unreachable from the fake, or `-status-callbacks` is off |
+| `/_control/stats` returns 404 | `-control-on-graph=false`; use the `-control-addr` port |
+| Blast returns 400 | `count`, `concurrency` or `batch_size` is above its limit |
+
+## FAQ
+
+**Is this an official Meta tool?** No. It is not affiliated with Meta.
+
+**Does it replace Meta's own load test?** No. Use it to test your system's behaviour under
+load and faults, cheaply and repeatably. Use Meta's tools to confirm real delivery.
+
+**Can I use it for the On-Premises API?** No. It imitates the Cloud API (Graph API) only.
+
+**Does it check template names or variables?** No. Any template message that is valid JSON is
+accepted.
+
+**Can several apps share one instance?** Yes. Statistics are split by `phone_number_id`. Reset
+clears everything, though, so give parallel test runs their own instance.
 
 ## Limitations
 
