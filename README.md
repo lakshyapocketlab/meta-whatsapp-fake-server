@@ -34,7 +34,8 @@ No real messages are sent, no Meta account is needed, and nothing is billed.
 - [Reading the statistics](#reading-the-statistics)
 - [Recipes](#recipes)
 - [Running a load test](#running-a-load-test)
-- [Deploying](#deploying)
+- [Testing n8n, Make and AI bots](docs/n8n-make-ai-bots.md)
+- [Deploying](#deploying) · [Hosting guide](docs/hosting.md)
 - [Troubleshooting](#troubleshooting)
 - [FAQ](#faq)
 - [Limitations](#limitations)
@@ -425,6 +426,10 @@ curl -s localhost:9090/_control/stats | jq .global
 
 A Docker Compose example is in [`examples/docker-compose.yml`](examples/docker-compose.yml).
 
+Testing a WhatsApp bot built in **n8n**, **Make** or your own AI agent? See
+[docs/n8n-make-ai-bots.md](docs/n8n-make-ai-bots.md): campaign reply spikes, duplicate
+webhooks and Meta throttling, step by step.
+
 ## Deploying
 
 The image is a static binary on a distroless base that runs as a non-root user. It listens on
@@ -433,6 +438,10 @@ Fly.io, Railway, Render, Cloud Run and others). Run it as a sibling service and 
 Graph base URL to the fake's internal address.
 
 State is kept in memory, so run a single replica per test.
+
+Step-by-step guides for a laptop tunnel, Render, Cloud Run, Hugging Face Spaces and any Docker
+host, and why serverless platforms like Vercel cannot run it, are in
+[docs/hosting.md](docs/hosting.md).
 
 To keep the control API away from anything public:
 
